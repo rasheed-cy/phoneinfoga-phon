@@ -55,6 +55,16 @@ This project is stable but unmaintained. Upcoming bugs won't be fixed and reposi
 - Does not allow to get the precise phone location
 - Does not allow to hack a phone
 
+
+## Telegram bot
+
+The Docker image can run a public Telegram bot on Render. Configure `TELEGRAM_BOT_TOKEN` as a secret environment variable, then use:
+
+- `/scan +14155552671` — PhoneInfoga scan.
+- `/veiled +967771296378` — Veiled Eye phone metadata (offline module only; account checks and web lookups are disabled).
+
+See [Telegram deployment instructions](docs/telegram-render.md).
+
 ## License
 
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fsundowndev%2FPhoneInfoga.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fsundowndev%2FPhoneInfoga?ref=badge_shield)
