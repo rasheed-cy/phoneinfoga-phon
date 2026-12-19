@@ -88,7 +88,10 @@ func getTelegramUpdates(ctx context.Context, token string, offset int64) ([]tele
 	resp, err := telegramHTTP.Do(req)
 	if err != nil { return nil, err }
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK { return nil, fmt.Errorf("Telegram returned HTTP %s", resp.Status) }
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("Telegram returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
 	var result telegramUpdatesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil { return nil, err }
 	if !result.OK { return nil, errors.New("Telegram API rejected getUpdates") }
