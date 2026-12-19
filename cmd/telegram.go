@@ -198,13 +198,13 @@ func getTelegramUpdates(ctx context.Context, token string, offset int64) ([]tele
 		return nil, errors.New("Telegram getUpdates request failed (network or TLS error)")
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		safeBody := strings.ReplaceAll(strings.TrimSpace(string(body)), token, "[REDACTED]")
 		return nil, fmt.Errorf("Telegram returned HTTP %s: %s", resp.Status, safeBody)
 	}
 	var result telegramUpdatesResponse
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, errors.New("Telegram returned an invalid getUpdates response")
 	}
 	if !result.OK {
