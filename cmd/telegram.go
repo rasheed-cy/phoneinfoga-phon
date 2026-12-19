@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,20 +36,15 @@ var telegramHTTP = &http.Client{Timeout: 45 * time.Second}
 func init() {
 	rootCmd.AddCommand(&cobra.Command{
 		Use:   "bot",
-		Short: "Run the restricted Telegram bot",
+		Short: "Run the public Telegram bot",
 		RunE:  runTelegramBot,
 	})
 }
 
 func runTelegramBot(cmd *cobra.Command, args []string) error {
 	token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
-	adminRaw := strings.TrimSpace(os.Getenv("TELEGRAM_ALLOWED_USER_ID"))
-	if token == "" || adminRaw == "" {
-		return errors.New("TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USER_ID are required")
-	}
-	adminID, err := strconv.ParseInt(adminRaw, 10, 64)
-	if err != nil || adminID <= 0 {
-		return errors.New("TELEGRAM_ALLOWED_USER_ID must be a valid positive Telegram user ID")
+	if token == "" {
+		return errors.New("TELEGRAM_BOT_TOKEN is required")
 	}
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
@@ -67,10 +61,10 @@ func runTelegramBot(cmd *cobra.Command, args []string) error {
 	}()
 
 	logrus.Info("Telegram bot started; health endpoint is available at /health")
-	return pollTelegram(context.Background(), token, adminID)
+	return pollTelegram(context.Background(), token)
 }
 
-func pollTelegram(ctx context.Context, token string, adminID int64) error {
+func pollTelegram(ctx context.Context, token string) error {
 	offset := int64(0)
 	for {
 		updates, err := getTelegramUpdates(ctx, token, offset)
@@ -82,10 +76,6 @@ func pollTelegram(ctx context.Context, token string, adminID int64) error {
 		for _, update := range updates {
 			offset = update.UpdateID + 1
 			if update.Message == nil { continue }
-			if update.Message.From.ID != adminID {
-				_ = sendTelegramMessage(token, update.Message.Chat.ID, "⛔ هذا البوت خاص وغير متاح لهذا الحساب.")
-				continue
-			}
 			handleTelegramMessage(token, update.Message.Chat.ID, update.Message.Text)
 		}
 	}
