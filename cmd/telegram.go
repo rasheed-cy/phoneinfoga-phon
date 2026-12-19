@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -23,17 +25,29 @@ type telegramUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  *struct {
 		Text string `json:"text"`
-		Chat struct { ID int64 `json:"id"` } `json:"chat"`
-		From struct { ID int64 `json:"id"` } `json:"from"`
+		Chat struct {
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
+		} `json:"chat"`
+		From struct {
+			ID int64 `json:"id"`
+		} `json:"from"`
 	} `json:"message"`
 }
 
 type telegramUpdatesResponse struct {
-	OK     bool             `json:"ok"`
-	Result []telegramUpdate `json:"result"`
+	OK          bool             `json:"ok"`
+	Description string           `json:"description"`
+	Result      []telegramUpdate `json:"result"`
+}
+
+type telegramAPIResponse struct {
+	OK          bool   `json:"ok"`
+	Description string `json:"description"`
 }
 
 var telegramHTTP = &http.Client{Timeout: 45 * time.Second}
+var telegramReady atomic.Bool
 var veiledRateMu sync.Mutex
 var veiledLastRequest = make(map[int64]time.Time)
 
@@ -52,10 +66,17 @@ func runTelegramBot(cmd *cobra.Command, args []string) error {
 	}
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
-	if port == "" { port = "8080" }
+	if port == "" {
+		port = "8080"
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if !telegramReady.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"status":"unhealthy","service":"phoneinfoga-telegram"}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"status":"ok","service":"phoneinfoga-telegram"}`)
 	})
 	go func() {
@@ -64,23 +85,103 @@ func runTelegramBot(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
+	// This bot uses long polling. Remove an old webhook while preserving queued updates.
+	if err := deleteTelegramWebhook(token); err != nil {
+		telegramReady.Store(false)
+		return err
+	}
+
 	logrus.Info("Telegram bot started; health endpoint is available at /health")
 	return pollTelegram(context.Background(), token)
 }
 
+func deleteTelegramWebhook(token string) error {
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/deleteWebhook?drop_pending_updates=false", token)
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return errors.New("could not prepare Telegram webhook cleanup request")
+	}
+	resp, err := telegramHTTP.Do(req)
+	if err != nil {
+		return errors.New("Telegram webhook cleanup request failed; check network connectivity and bot token")
+	}
+	defer resp.Body.Close()
+	var result telegramAPIResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
+		return fmt.Errorf("Telegram webhook cleanup returned HTTP %s with an unreadable response", resp.Status)
+	}
+	if resp.StatusCode != http.StatusOK || !result.OK {
+		detail := strings.ReplaceAll(result.Description, token, "[REDACTED]")
+		return fmt.Errorf("Telegram webhook cleanup failed (HTTP %s): %s", resp.Status, detail)
+	}
+	return nil
+}
+
+func telegramOffsetPath() string {
+	if path := strings.TrimSpace(os.Getenv("TELEGRAM_OFFSET_FILE")); path != "" {
+		return path
+	}
+	return "/var/data/telegram-offset"
+}
+
+func loadTelegramOffset() (int64, error) {
+	data, err := os.ReadFile(telegramOffsetPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	offset, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || offset < 0 {
+		return 0, errors.New("stored Telegram polling offset is invalid")
+	}
+	return offset, nil
+}
+
+func saveTelegramOffset(offset int64) error {
+	path := telegramOffsetPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(offset, 10)), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func pollTelegram(ctx context.Context, token string) error {
-	offset := int64(0)
+	offset, err := loadTelegramOffset()
+	if err != nil {
+		return fmt.Errorf("could not load Telegram polling offset: %w", err)
+	}
 	for {
 		updates, err := getTelegramUpdates(ctx, token, offset)
 		if err != nil {
+			telegramReady.Store(false)
 			logrus.WithError(err).Warn("Telegram polling failed; retrying")
 			time.Sleep(3 * time.Second)
 			continue
 		}
+		telegramReady.Store(true)
 		for _, update := range updates {
+			if update.Message != nil && update.Message.Chat.Type == "private" {
+				if err := handleTelegramMessage(token, update.Message.Chat.ID, update.Message.From.ID, update.Message.Text); err != nil {
+					logrus.WithError(err).Warn("Telegram update could not be completed; it will be retried")
+					telegramReady.Store(false)
+					time.Sleep(3 * time.Second)
+					break
+				}
+			}
+			// Only acknowledge an update after it was handled (or intentionally ignored).
 			offset = update.UpdateID + 1
-			if update.Message == nil { continue }
-			handleTelegramMessage(token, update.Message.Chat.ID, update.Message.Text)
+			if err := saveTelegramOffset(offset); err != nil {
+				logrus.WithError(err).Error("Could not persist Telegram polling offset")
+				telegramReady.Store(false)
+				time.Sleep(3 * time.Second)
+				break
+			}
 		}
 	}
 }
@@ -88,133 +189,172 @@ func pollTelegram(ctx context.Context, token string) error {
 func getTelegramUpdates(ctx context.Context, token string, offset int64) ([]telegramUpdate, error) {
 	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?timeout=30&offset=%d", token, offset)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, errors.New("could not prepare Telegram polling request")
+	}
 	resp, err := telegramHTTP.Do(req)
-	if err != nil { return nil, err }
+	if err != nil {
+		// Do not return the raw transport error: it can contain the token-bearing URL.
+		return nil, errors.New("Telegram getUpdates request failed (network or TLS error)")
+	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("Telegram returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		safeBody := strings.ReplaceAll(strings.TrimSpace(string(body)), token, "[REDACTED]")
+		return nil, fmt.Errorf("Telegram returned HTTP %s: %s", resp.Status, safeBody)
 	}
 	var result telegramUpdatesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil { return nil, err }
-	if !result.OK { return nil, errors.New("Telegram API rejected getUpdates") }
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, errors.New("Telegram returned an invalid getUpdates response")
+	}
+	if !result.OK {
+		detail := strings.ReplaceAll(result.Description, token, "[REDACTED]")
+		return nil, fmt.Errorf("Telegram API rejected getUpdates: %s", detail)
+	}
 	return result.Result, nil
 }
 
 func sendTelegramMessage(token string, chatID int64, message string) error {
-	payload, _ := json.Marshal(map[string]interface{}{"chat_id": chatID, "text": message})
-	req, err := http.NewRequest(http.MethodPost,
-		fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token),
-		bytes.NewReader(payload))
-	if err != nil { return err }
+	payload, err := json.Marshal(map[string]interface{}{"chat_id": chatID, "text": message})
+	if err != nil {
+		return errors.New("could not encode Telegram reply")
+	}
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return errors.New("could not prepare Telegram reply")
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := telegramHTTP.Do(req)
-	if err != nil { return err }
+	if err != nil {
+		return errors.New("Telegram sendMessage request failed (network or TLS error)")
+	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK { return fmt.Errorf("Telegram sendMessage returned HTTP %s", resp.Status) }
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		safeBody := strings.ReplaceAll(strings.TrimSpace(string(body)), token, "[REDACTED]")
+		return fmt.Errorf("Telegram sendMessage returned HTTP %s: %s", resp.Status, safeBody)
+	}
 	return nil
 }
 
-func handleTelegramMessage(token string, chatID int64, text string) {
-	text = strings.TrimSpace(text)
-	switch {
-	case text == "/start" || text == "/help":
-		_ = sendTelegramMessage(token, chatID,
+func telegramCommand(text string) (string, []string) {
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) == 0 {
+		return "", nil
+	}
+	name := strings.SplitN(parts[0], "@", 2)[0]
+	return name, parts[1:]
+}
+
+func handleTelegramMessage(token string, chatID, userID int64, text string) error {
+	command, args := telegramCommand(text)
+	switch command {
+	case "/start", "/help":
+		return sendTelegramMessage(token, chatID,
 			"مرحباً بك في PhoneInfoga Bot\n\n"+
 				"الأوامر المتاحة:\n/start - بدء الاستخدام\n/help - المساعدة\n"+
 				"/scan +14155552671 - فحص PhoneInfoga\n"+
-				"/veiled +967771296378 - تحليل Veiled Eye للبيانات التقنية العامة\n\n"+
-				"استخدم الخدمة فقط للأرقام التي تملك حق فحصها.")
-	case strings.HasPrefix(text, "/veiled"):
-		parts := strings.Fields(text)
-		if len(parts) != 2 {
-			_ = sendTelegramMessage(token, chatID, "طريقة الاستخدام:\n/veiled +967771296378")
-			return
+				"/veiled +967771296378 - بيانات الرقم التقنية العامة عبر Veiled Eye\n\n"+
+				"النتائج متاحة في المحادثات الخاصة فقط. استخدم الخدمة للأرقام التي تملك حق فحصها.")
+	case "/veiled":
+		if len(args) != 1 {
+			return sendTelegramMessage(token, chatID, "طريقة الاستخدام:\n/veiled +967771296378")
 		}
-		number := parts[1]
-		if len(number) < 8 || len(number) > 16 || !strings.HasPrefix(number, "+") {
-			_ = sendTelegramMessage(token, chatID, "❌ أدخل الرقم بالصيغة الدولية، مثال: +967771296378")
-			return
+		number := args[0]
+		if !validInternationalPhone(number) {
+			return sendTelegramMessage(token, chatID, "❌ أدخل الرقم بالصيغة الدولية، مثال: +967771296378")
 		}
-		for _, digit := range number[1:] {
-			if digit < '0' || digit > '9' {
-				_ = sendTelegramMessage(token, chatID, "❌ استخدم + متبوعاً بأرقام فقط، دون مسافات أو رموز.")
-				return
-			}
+		if !allowVeiledRequest(userID) {
+			return sendTelegramMessage(token, chatID, "⏳ انتظر 20 ثانية قبل طلب فحص Veiled Eye آخر.")
 		}
-		if !allowVeiledRequest(chatID) {
-			_ = sendTelegramMessage(token, chatID, "⏳ انتظر 20 ثانية قبل طلب فحص Veiled Eye آخر.")
-			return
+		if err := sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل البيانات التقنية العامة عبر Veiled Eye..."); err != nil {
+			return err
 		}
-		_ = sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل البيانات التقنية العامة عبر Veiled Eye...")
 		output, err := runVeiledEyeScan(number)
 		if err != nil {
-			_ = sendTelegramMessage(token, chatID, "تعذر تشغيل Veiled Eye. تحقق من سجل Render أو أعد المحاولة لاحقاً.")
 			logrus.WithError(err).Warn("Veiled Eye scan failed")
-			return
+			return sendTelegramMessage(token, chatID, "تعذر تشغيل Veiled Eye. تحقق من سجل Render أو أعد المحاولة لاحقاً.")
 		}
-		_ = sendTelegramMessage(token, chatID, output)
-	case strings.HasPrefix(text, "/scan"):
-		parts := strings.Fields(text)
-		if len(parts) != 2 {
-			_ = sendTelegramMessage(token, chatID, "طريقة الاستخدام:\n/scan +14155552671")
-			return
+		return sendTelegramMessage(token, chatID, output)
+	case "/scan":
+		if len(args) != 1 {
+			return sendTelegramMessage(token, chatID, "طريقة الاستخدام:\n/scan +14155552671")
 		}
-		number := parts[1]
-		if len(number) < 7 || len(number) > 20 {
-			_ = sendTelegramMessage(token, chatID, "❌ صيغة الرقم غير صحيحة. استخدم رمز الدولة، مثال: +14155552671")
-			return
+		number := args[0]
+		if !validInternationalPhone(number) {
+			return sendTelegramMessage(token, chatID, "❌ أدخل الرقم بالصيغة الدولية، مثال: +14155552671")
 		}
-		_ = sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل المعلومات العامة للرقم: "+number)
+		if err := sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل المعلومات العامة للرقم: "+number); err != nil {
+			return err
+		}
 		output, err := runPhoneInfogaScan(number)
 		if err != nil {
-			_ = sendTelegramMessage(token, chatID, "تعذر إكمال الفحص. تحقق من صيغة الرقم وإعدادات الخدمة.")
 			logrus.WithError(err).Warn("PhoneInfoga scan failed")
-			return
+			return sendTelegramMessage(token, chatID, "تعذر إكمال الفحص. تحقق من صيغة الرقم وإعدادات الخدمة.")
 		}
-		if len(output) > 3800 { output = output[:3800] + "\n… تم اختصار النتيجة." }
-		if strings.TrimSpace(output) == "" { output = "لم يُرجع محرك الفحص نتائج نصية لهذا الرقم." }
-		_ = sendTelegramMessage(token, chatID, "📋 نتيجة الفحص\n\n"+output)
+		if len(output) > 3500 {
+			output = output[:3500] + "\n… تم اختصار النتيجة."
+		}
+		if strings.TrimSpace(output) == "" {
+			output = "لم يُرجع محرك الفحص نتائج نصية لهذا الرقم."
+		}
+		return sendTelegramMessage(token, chatID, "📋 نتيجة الفحص\n\n"+output)
 	default:
-		_ = sendTelegramMessage(token, chatID, "أرسل /help لعرض الأوامر.")
+		return sendTelegramMessage(token, chatID, "أرسل /help لعرض الأوامر.")
 	}
 }
 
+func validInternationalPhone(number string) bool {
+	if len(number) < 8 || len(number) > 16 || !strings.HasPrefix(number, "+") {
+		return false
+	}
+	for _, digit := range number[1:] {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
 
-func allowVeiledRequest(chatID int64) bool {
+func allowVeiledRequest(userID int64) bool {
 	veiledRateMu.Lock()
 	defer veiledRateMu.Unlock()
 	now := time.Now()
-	if last, ok := veiledLastRequest[chatID]; ok && now.Sub(last) < 20*time.Second {
+	if last, ok := veiledLastRequest[userID]; ok && now.Sub(last) < 20*time.Second {
 		return false
 	}
-	veiledLastRequest[chatID] = now
+	veiledLastRequest[userID] = now
 	return true
 }
 
 func runVeiledEyeScan(number string) (string, error) {
+	if !validInternationalPhone(number) {
+		return "", errors.New("invalid international phone number")
+	}
 	workDir, err := os.MkdirTemp("", "veiled-eye-")
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer os.RemoveAll(workDir)
 
 	outputPath := filepath.Join(workDir, "report.json")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// The CLI receives the validated number as one argument; no shell is invoked.
 	cmd := exec.CommandContext(ctx, "veiled-eye", "scan",
 		"--modules", "phone", "--no-chain", "--no-crossref",
 		"--output", outputPath, number)
 	cmd.Dir = workDir
-
-	// The public bot runs Veiled Eye's offline phone metadata module only.
-	// Account-registration checks and web searches are deliberately disabled.
 	env := os.Environ()
 	for _, key := range []string{"VEILED_HOME", "VEILED_PHONE_IGNORANT", "VEILED_PHONE_WEB", "VEILED_PHONE_REGION", "VEILED_QUIET"} {
 		prefix := key + "="
 		filtered := env[:0]
 		for _, item := range env {
-			if !strings.HasPrefix(item, prefix) { filtered = append(filtered, item) }
+			if !strings.HasPrefix(item, prefix) {
+				filtered = append(filtered, item)
+			}
 		}
 		env = filtered
 	}
@@ -226,38 +366,59 @@ func runVeiledEyeScan(number string) (string, error) {
 		"VEILED_QUIET=1",
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		if ctx.Err() != nil { return "", errors.New("Veiled Eye scan timed out") }
+		if ctx.Err() != nil {
+			return "", errors.New("Veiled Eye scan timed out")
+		}
 		return "", fmt.Errorf("Veiled Eye command failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 
 	data, err := os.ReadFile(outputPath)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	var report map[string]map[string][]map[string]interface{}
-	if err := json.Unmarshal(data, &report); err != nil { return "", err }
+	if err := json.Unmarshal(data, &report); err != nil {
+		return "", err
+	}
 	moduleResults := report["phone"]
 	records := moduleResults[number]
-	if len(records) == 0 {
-		for _, candidate := range moduleResults { records = candidate; break }
+	if len(records) < 4 {
+		return "", errors.New("Veiled Eye returned an incomplete report")
 	}
-	if len(records) < 4 { return "", errors.New("Veiled Eye returned an incomplete report") }
 	raw, ok := records[3]["raw"].(map[string]interface{})
-	if !ok { return "", errors.New("Veiled Eye did not return phone metadata") }
+	if !ok {
+		return "", errors.New("Veiled Eye did not return phone metadata")
+	}
 	numbers, ok := raw["numbers"].([]interface{})
-	if !ok || len(numbers) == 0 { return "", errors.New("Veiled Eye returned no phone data") }
+	if !ok || len(numbers) == 0 {
+		return "", errors.New("Veiled Eye returned no phone data")
+	}
 	info, ok := numbers[0].(map[string]interface{})
-	if !ok { return "", errors.New("Veiled Eye returned an invalid phone record") }
+	if !ok {
+		return "", errors.New("Veiled Eye returned an invalid phone record")
+	}
 
 	get := func(key string) string {
-		if value, ok := info[key].(string); ok && value != "" { return value }
+		if value, ok := info[key].(string); ok && value != "" {
+			return value
+		}
 		return "غير متاح"
 	}
 	valid := "غير صالح أو غير معروف"
-	if value, ok := info["valid"].(bool); ok && value { valid = "صالح" }
+	if value, ok := info["valid"].(bool); ok && value {
+		valid = "صالح"
+	}
 	timezones := "غير متاح"
 	if values, ok := info["timezones"].([]interface{}); ok && len(values) > 0 {
 		items := make([]string, 0, len(values))
-		for _, value := range values { if s, ok := value.(string); ok { items = append(items, s) } }
-		if len(items) > 0 { timezones = strings.Join(items, ", ") }
+		for _, value := range values {
+			if s, ok := value.(string); ok {
+				items = append(items, s)
+			}
+		}
+		if len(items) > 0 {
+			timezones = strings.Join(items, ", ")
+		}
 	}
 	return "🔎 نتيجة Veiled Eye\n\n" +
 		"الرقم: " + get("international") + "\n" +
@@ -271,19 +432,29 @@ func runVeiledEyeScan(number string) (string, error) {
 }
 
 func runPhoneInfogaScan(number string) (string, error) {
+	if !validInternationalPhone(number) {
+		return "", errors.New("invalid international phone number")
+	}
+	// os.Executable resolves to this application's own trusted binary. The
+	// untrusted phone number is a separate argv value, never shell input.
 	executable, err := os.Executable()
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, "scan", "--number", number)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil { return "", errors.New("scan timed out") }
-		return "", fmt.Errorf("scan command failed: %w", err)
+		if ctx.Err() != nil {
+			return "", errors.New("PhoneInfoga scan timed out")
+		}
+		return "", fmt.Errorf("PhoneInfoga scan failed: %w", err)
 	}
 	result := strings.TrimSpace(stdout.String())
-	if result == "" { result = strings.TrimSpace(stderr.String()) }
+	if result == "" {
+		result = strings.TrimSpace(stderr.String())
+	}
 	return result, nil
 }
-
