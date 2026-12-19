@@ -120,12 +120,13 @@ func handleTelegramMessage(token string, chatID int64, text string) {
 		_ = sendTelegramMessage(token, chatID,
 			"مرحباً بك في PhoneInfoga Bot\n\n"+
 				"الأوامر المتاحة:\n/start - بدء الاستخدام\n/help - المساعدة\n"+
-				"/scan +14155552671 - فحص معلومات الرقم العامة\n\n"+
+				"/scan +14155552671 - فحص PhoneInfoga\n"+
+				"/veiled +967771296378 - تحليل Veiled Eye للبيانات التقنية العامة\n\n"+
 				"استخدم الخدمة فقط للأرقام التي تملك حق فحصها.")
 	case strings.HasPrefix(text, "/veiled"):
 		parts := strings.Fields(text)
 		if len(parts) != 2 {
-			_ = sendTelegramMessage(token, chatID, "طريقة الاستخدام:\\n/veiled +967771296378")
+			_ = sendTelegramMessage(token, chatID, "طريقة الاستخدام:\n/veiled +967771296378")
 			return
 		}
 		number := parts[1]
@@ -234,14 +235,14 @@ func runVeiledEyeScan(number string) (string, error) {
 		for _, value := range values { if s, ok := value.(string); ok { items = append(items, s) } }
 		if len(items) > 0 { timezones = strings.Join(items, ", ") }
 	}
-	return "🔎 نتيجة Veiled Eye\\n\\n" +
-		"الرقم: " + get("international") + "\\n" +
-		"الحالة: " + valid + "\\n" +
-		"الدولة: " + get("country") + "\\n" +
-		"المنطقة: " + get("region") + "\\n" +
-		"شركة الاتصالات: " + get("carrier") + "\\n" +
-		"نوع الخط: " + get("line_type") + "\\n" +
-		"المناطق الزمنية: " + timezones + "\\n\\n" +
+	return "🔎 نتيجة Veiled Eye\n\n" +
+		"الرقم: " + get("international") + "\n" +
+		"الحالة: " + valid + "\n" +
+		"الدولة: " + get("country") + "\n" +
+		"المنطقة: " + get("region") + "\n" +
+		"شركة الاتصالات: " + get("carrier") + "\n" +
+		"نوع الخط: " + get("line_type") + "\n" +
+		"المناطق الزمنية: " + timezones + "\n\n" +
 		"ملاحظة: تم تعطيل فحوص الحسابات والبحث عبر الويب؛ النتيجة تقتصر على بيانات الرقم التقنية العامة.", nil
 }
 
