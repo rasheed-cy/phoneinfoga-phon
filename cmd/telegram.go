@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -173,5 +171,3 @@ func runPhoneInfogaScan(number string) (string, error) {
 	return result, nil
 }
 
-var _ = url.QueryEscape
-var _ sync.Mutex
