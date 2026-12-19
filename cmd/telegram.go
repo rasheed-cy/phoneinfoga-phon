@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -121,6 +122,25 @@ func handleTelegramMessage(token string, chatID int64, text string) {
 				"الأوامر المتاحة:\n/start - بدء الاستخدام\n/help - المساعدة\n"+
 				"/scan +14155552671 - فحص معلومات الرقم العامة\n\n"+
 				"استخدم الخدمة فقط للأرقام التي تملك حق فحصها.")
+	case strings.HasPrefix(text, "/veiled"):
+		parts := strings.Fields(text)
+		if len(parts) != 2 {
+			_ = sendTelegramMessage(token, chatID, "طريقة الاستخدام:\\n/veiled +967771296378")
+			return
+		}
+		number := parts[1]
+		if len(number) < 7 || len(number) > 20 || !strings.HasPrefix(number, "+") {
+			_ = sendTelegramMessage(token, chatID, "❌ أدخل الرقم بالصيغة الدولية، مثال: +967771296378")
+			return
+		}
+		_ = sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل البيانات التقنية العامة عبر Veiled Eye...")
+		output, err := runVeiledEyeScan(number)
+		if err != nil {
+			_ = sendTelegramMessage(token, chatID, "تعذر تشغيل Veiled Eye. تحقق من سجل Render أو أعد المحاولة لاحقاً.")
+			logrus.WithError(err).Warn("Veiled Eye scan failed")
+			return
+		}
+		_ = sendTelegramMessage(token, chatID, output)
 	case strings.HasPrefix(text, "/scan"):
 		parts := strings.Fields(text)
 		if len(parts) != 2 {
@@ -145,6 +165,84 @@ func handleTelegramMessage(token string, chatID int64, text string) {
 	default:
 		_ = sendTelegramMessage(token, chatID, "أرسل /help لعرض الأوامر.")
 	}
+}
+
+
+func runVeiledEyeScan(number string) (string, error) {
+	workDir, err := os.MkdirTemp("", "veiled-eye-")
+	if err != nil { return "", err }
+	defer os.RemoveAll(workDir)
+
+	outputPath := filepath.Join(workDir, "report.json")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "veiled-eye", "scan",
+		"--modules", "phone", "--no-chain", "--no-crossref",
+		"--output", outputPath, number)
+	cmd.Dir = workDir
+
+	// The public bot runs Veiled Eye's offline phone metadata module only.
+	// Account-registration checks and web searches are deliberately disabled.
+	env := os.Environ()
+	for _, key := range []string{"VEILED_HOME", "VEILED_PHONE_IGNORANT", "VEILED_PHONE_WEB", "VEILED_PHONE_REGION", "VEILED_QUIET"} {
+		prefix := key + "="
+		filtered := env[:0]
+		for _, item := range env {
+			if !strings.HasPrefix(item, prefix) { filtered = append(filtered, item) }
+		}
+		env = filtered
+	}
+	cmd.Env = append(env,
+		"VEILED_HOME="+workDir,
+		"VEILED_PHONE_IGNORANT=0",
+		"VEILED_PHONE_WEB=0",
+		"VEILED_PHONE_REGION=YE",
+		"VEILED_QUIET=1",
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil { return "", errors.New("Veiled Eye scan timed out") }
+		return "", fmt.Errorf("Veiled Eye command failed: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+
+	data, err := os.ReadFile(outputPath)
+	if err != nil { return "", err }
+	var report map[string]map[string][]map[string]interface{}
+	if err := json.Unmarshal(data, &report); err != nil { return "", err }
+	moduleResults := report["phone"]
+	records := moduleResults[number]
+	if len(records) == 0 {
+		for _, candidate := range moduleResults { records = candidate; break }
+	}
+	if len(records) < 4 { return "", errors.New("Veiled Eye returned an incomplete report") }
+	raw, ok := records[3]["raw"].(map[string]interface{})
+	if !ok { return "", errors.New("Veiled Eye did not return phone metadata") }
+	numbers, ok := raw["numbers"].([]interface{})
+	if !ok || len(numbers) == 0 { return "", errors.New("Veiled Eye returned no phone data") }
+	info, ok := numbers[0].(map[string]interface{})
+	if !ok { return "", errors.New("Veiled Eye returned an invalid phone record") }
+
+	get := func(key string) string {
+		if value, ok := info[key].(string); ok && value != "" { return value }
+		return "غير متاح"
+	}
+	valid := "غير صالح أو غير معروف"
+	if value, ok := info["valid"].(bool); ok && value { valid = "صالح" }
+	timezones := "غير متاح"
+	if values, ok := info["timezones"].([]interface{}); ok && len(values) > 0 {
+		items := make([]string, 0, len(values))
+		for _, value := range values { if s, ok := value.(string); ok { items = append(items, s) } }
+		if len(items) > 0 { timezones = strings.Join(items, ", ") }
+	}
+	return "🔎 نتيجة Veiled Eye\\n\\n" +
+		"الرقم: " + get("international") + "\\n" +
+		"الحالة: " + valid + "\\n" +
+		"الدولة: " + get("country") + "\\n" +
+		"المنطقة: " + get("region") + "\\n" +
+		"شركة الاتصالات: " + get("carrier") + "\\n" +
+		"نوع الخط: " + get("line_type") + "\\n" +
+		"المناطق الزمنية: " + timezones + "\\n\\n" +
+		"ملاحظة: تم تعطيل فحوص الحسابات والبحث عبر الويب؛ النتيجة تقتصر على بيانات الرقم التقنية العامة.", nil
 }
 
 func runPhoneInfogaScan(number string) (string, error) {
