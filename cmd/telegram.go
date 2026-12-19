@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -33,6 +34,8 @@ type telegramUpdatesResponse struct {
 }
 
 var telegramHTTP = &http.Client{Timeout: 45 * time.Second}
+var veiledRateMu sync.Mutex
+var veiledLastRequest = make(map[int64]time.Time)
 
 func init() {
 	rootCmd.AddCommand(&cobra.Command{
@@ -130,8 +133,18 @@ func handleTelegramMessage(token string, chatID int64, text string) {
 			return
 		}
 		number := parts[1]
-		if len(number) < 7 || len(number) > 20 || !strings.HasPrefix(number, "+") {
+		if len(number) < 8 || len(number) > 16 || !strings.HasPrefix(number, "+") {
 			_ = sendTelegramMessage(token, chatID, "❌ أدخل الرقم بالصيغة الدولية، مثال: +967771296378")
+			return
+		}
+		for _, digit := range number[1:] {
+			if digit < '0' || digit > '9' {
+				_ = sendTelegramMessage(token, chatID, "❌ استخدم + متبوعاً بأرقام فقط، دون مسافات أو رموز.")
+				return
+			}
+		}
+		if !allowVeiledRequest(chatID) {
+			_ = sendTelegramMessage(token, chatID, "⏳ انتظر 20 ثانية قبل طلب فحص Veiled Eye آخر.")
 			return
 		}
 		_ = sendTelegramMessage(token, chatID, "⏳ جارٍ تحليل البيانات التقنية العامة عبر Veiled Eye...")
@@ -168,6 +181,17 @@ func handleTelegramMessage(token string, chatID int64, text string) {
 	}
 }
 
+
+func allowVeiledRequest(chatID int64) bool {
+	veiledRateMu.Lock()
+	defer veiledRateMu.Unlock()
+	now := time.Now()
+	if last, ok := veiledLastRequest[chatID]; ok && now.Sub(last) < 20*time.Second {
+		return false
+	}
+	veiledLastRequest[chatID] = now
+	return true
+}
 
 func runVeiledEyeScan(number string) (string, error) {
 	workDir, err := os.MkdirTemp("", "veiled-eye-")
