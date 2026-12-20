@@ -537,7 +537,7 @@ func runDomainRecon(input string) (string, error) {
 	if records, e := net.DefaultResolver.LookupMX(ctx, host); e == nil && len(records) > 0 {
 		values := make([]string, 0, len(records))
 		for _, record := range records { values = append(values, strings.TrimSuffix(record.Host, ".")+" (أولوية "+strconv.Itoa(int(record.Pref))+")") }
-		lines = append(lines, "", "✉️ سجلات MX:", strings.Join(values, "\\n"))
+		lines = append(lines, "", "✉️ سجلات MX:", strings.Join(values, "\n"))
 	} else { lines = append(lines, "", "✉️ سجلات MX: غير متاحة") }
 	if records, e := net.DefaultResolver.LookupNS(ctx, host); e == nil && len(records) > 0 {
 		values := make([]string, 0, len(records))
@@ -546,7 +546,7 @@ func runDomainRecon(input string) (string, error) {
 	}
 	if records, e := net.DefaultResolver.LookupTXT(ctx, host); e == nil && len(records) > 0 {
 		if len(records) > 5 { records = records[:5] }
-		lines = append(lines, "", "📝 سجلات TXT:", strings.Join(records, "\\n"))
+		lines = append(lines, "", "📝 سجلات TXT:", strings.Join(records, "\n"))
 	}
 	// Pin the TLS connection to an already-validated public IP to avoid DNS rebinding.
 	conn, dialErr := net.DialTimeout("tcp", net.JoinHostPort(ips[0].IP.String(), "443"), 5*time.Second)
@@ -563,7 +563,9 @@ func runDomainRecon(input string) (string, error) {
 		_ = tlsConn.Close()
 	} else { lines = append(lines, "", "🔐 شهادة TLS: المنفذ 443 غير متاح") }
 	lines = append(lines, "", "ملاحظة: فحص سلبي لسجلات DNS وشهادة TLS العامة فقط؛ لا يجري استغلالاً أو فحص منافذ.")
-	return strings.Join(lines, "\\n"), nil
+	report := strings.Join(lines, "\n")
+	if len(report) > 3800 { report = report[:3800] + "\n… تم اختصار التقرير." }
+	return report, nil
 }
 
 func runPhoneInfogaScan(number string) (string, error) {
