@@ -257,6 +257,7 @@ func handleTelegramMessage(token string, chatID, userID int64, text string) erro
 				"الأوامر المتاحة:\n/start - بدء الاستخدام\n/help - المساعدة\n"+
 				"/scan +14155552671 - فحص PhoneInfoga\n"+
 				"/veiled +967771296378 - بيانات الرقم التقنية العامة عبر Veiled Eye\n\n"+
+				"أو أرسل رقم الهاتف مباشرة مثل +967771296378 ليبدأ التحليل التلقائي بجميع الأدوات.\\n"+
 				"النتائج متاحة في المحادثات الخاصة فقط. استخدم الخدمة للأرقام التي تملك حق فحصها.")
 	case "/veiled":
 		if len(args) != 1 {
