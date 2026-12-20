@@ -62,6 +62,7 @@ The Docker image can run a public Telegram bot on Render. Configure `TELEGRAM_BO
 
 - `/scan +14155552671` — PhoneInfoga scan.
 - `/veiled +967771296378` — Veiled Eye phone metadata (offline module only; account checks and web lookups are disabled).
+- `/domain example.com` — passive DNS and TLS certificate reconnaissance.
 
 See [Telegram deployment instructions](docs/telegram-render.md).
 
