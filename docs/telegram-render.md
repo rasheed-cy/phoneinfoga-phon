@@ -15,8 +15,8 @@ The container starts the existing `phoneinfoga bot` command. The bot polls Teleg
 
 ## Commands
 
-- `/scan +14155552671` — PhoneInfoga scan.
-- `/veiled +967771296378` — Veiled Eye phone metadata using its offline phone module only.
+- Send a bare international number such as `+967771296378` — automatically runs both PhoneInfoga and Veiled Eye and combines the available technical metadata into one Arabic report. No command prefix is required.
+- `/scan +14155552671` — PhoneInfoga-only scan (optional explicit command).\n- `/veiled +967771296378` — Veiled Eye-only technical metadata (optional explicit command).
 - `/help` — show usage.
 
 Veiled Eye 3.1.0 is installed in the same Docker image. The integration invokes the documented CLI form:
