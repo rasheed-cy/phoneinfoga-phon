@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: phoneinfoga-telegram
+    runtime: docker
+    plan: starter
+    numInstances: 1
+    dockerCommand: bot
+    healthCheckPath: /health
+    disk:
+      name: phoneinfoga-telegram-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
