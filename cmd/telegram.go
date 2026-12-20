@@ -557,7 +557,7 @@ func runDomainRecon(input string) (string, error) {
 			state := tlsConn.ConnectionState()
 			if len(state.PeerCertificates) > 0 {
 				cert := state.PeerCertificates[0]
-				lines = append(lines, "", "🔐 شهادة TLS:", "المُصدر: "+cert.Issuer.String(), "صالحة من: "+cert.NotBefore.UTC().Format("2006-01-02"), "تنتهي: "+cert.NotAfter.UTC().Format("2006-01-02"), "بروتوكول: "+tls.VersionName(state.Version))
+				lines = append(lines, "", "🔐 شهادة TLS:", "المُصدر: "+cert.Issuer.String(), "صالحة من: "+cert.NotBefore.UTC().Format("2006-01-02"), "تنتهي: "+cert.NotAfter.UTC().Format("2006-01-02"), "بروتوكول: "+fmt.Sprintf("0x%04x", state.Version))
 			}
 		} else { lines = append(lines, "", "🔐 شهادة TLS: تعذر إكمال المصافحة") }
 		_ = tlsConn.Close()
