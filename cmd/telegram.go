@@ -302,8 +302,58 @@ func handleTelegramMessage(token string, chatID, userID int64, text string) erro
 		}
 		return sendTelegramMessage(token, chatID, "📋 نتيجة الفحص\n\n"+output)
 	default:
-		return sendTelegramMessage(token, chatID, "أرسل /help لعرض الأوامر.")
+		// A bare international number is treated as an automatic scan request.
+		// Keep command handling explicit, but remove the need for /scan or /veiled.
+		if validInternationalPhone(strings.TrimSpace(text)) {
+			return runAutomaticPhoneScan(token, chatID, userID, strings.TrimSpace(text))
+		}
+		return sendTelegramMessage(token, chatID,
+			"أرسل رقم الهاتف مباشرة بالصيغة الدولية، مثال: +967771296378\\n"+
+				"سأشغّل أدوات التحليل المتاحة تلقائياً دون الحاجة إلى كتابة أي أمر.")
 	}
+}
+
+func runAutomaticPhoneScan(token string, chatID, userID int64, number string) error {
+	if !allowVeiledRequest(userID) {
+		return sendTelegramMessage(token, chatID, "⏳ انتظر 20 ثانية قبل طلب تحليل رقم آخر.")
+	}
+	if err := sendTelegramMessage(token, chatID,
+		"🔎 بدأ التحليل التلقائي للرقم: "+number+"\\n"+
+			"سيتم تشغيل PhoneInfoga وVeiled Eye وجمع البيانات التقنية العامة المتاحة..."); err != nil {
+		return err
+	}
+
+	var sections []string
+	phoneOutput, phoneErr := runPhoneInfogaScan(number)
+	if phoneErr != nil {
+		logrus.WithError(phoneErr).Warn("Automatic PhoneInfoga scan failed")
+		sections = append(sections, "📡 PhoneInfoga\\nتعذر إكمال هذا الجزء من الفحص.")
+	} else {
+		phoneOutput = strings.TrimSpace(phoneOutput)
+		if phoneOutput == "" {
+			phoneOutput = "لم يُرجع المحرك نتائج نصية."
+		}
+		if len(phoneOutput) > 2200 {
+			phoneOutput = phoneOutput[:2200] + "\\n… تم اختصار النتيجة."
+		}
+		sections = append(sections, "📡 PhoneInfoga\\n"+phoneOutput)
+	}
+
+	veiledOutput, veiledErr := runVeiledEyeScan(number)
+	if veiledErr != nil {
+		logrus.WithError(veiledErr).Warn("Automatic Veiled Eye scan failed")
+		sections = append(sections, "🧭 Veiled Eye\\nتعذر إكمال هذا الجزء من الفحص.")
+	} else {
+		sections = append(sections, veiledOutput)
+	}
+
+	report := "📋 التقرير الموحّد\\nالرقم: "+number+"\\n\\n"+
+		strings.Join(sections, "\\n\\n--------------------\\n\\n")+
+		"\\n\\nملاحظة: النتائج بيانات تقنية عامة فقط، وقد تختلف حسب توفر بيانات شركات الاتصالات. لا تتضمن تحديد هوية صاحب الرقم أو حساباته الخاصة."
+	if len(report) > 3900 {
+		report = report[:3900] + "\\n… تم اختصار التقرير."
+	}
+	return sendTelegramMessage(token, chatID, report)
 }
 
 func validInternationalPhone(number string) bool {
