@@ -175,13 +175,14 @@ func pollTelegram(ctx context.Context, token string) error {
 				}
 			}
 			// Only acknowledge an update after it was handled (or intentionally ignored).
-			offset = update.UpdateID + 1
-			if err := saveTelegramOffset(offset); err != nil {
+			nextOffset := update.UpdateID + 1
+			if err := saveTelegramOffset(nextOffset); err != nil {
 				logrus.WithError(err).Error("Could not persist Telegram polling offset")
 				telegramReady.Store(false)
 				time.Sleep(3 * time.Second)
 				break
 			}
+			offset = nextOffset
 		}
 	}
 }
