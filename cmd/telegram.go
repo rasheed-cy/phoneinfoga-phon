@@ -349,7 +349,7 @@ func runVeiledEyeScan(number string) (string, error) {
 		"--output", outputPath, number)
 	cmd.Dir = workDir
 	env := os.Environ()
-	for _, key := range []string{"VEILED_HOME", "VEILED_PHONE_IGNORANT", "VEILED_PHONE_WEB", "VEILED_PHONE_REGION", "VEILED_QUIET"} {
+	for _, key := range []string{"TELEGRAM_BOT_TOKEN", "VEILED_HOME", "VEILED_PHONE_IGNORANT", "VEILED_PHONE_WEB", "VEILED_PHONE_REGION", "VEILED_QUIET"} {
 		prefix := key + "="
 		filtered := env[:0]
 		for _, item := range env {
