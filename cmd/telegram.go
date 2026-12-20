@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -256,7 +258,8 @@ func handleTelegramMessage(token string, chatID, userID int64, text string) erro
 			"مرحباً بك في PhoneInfoga Bot\n\n"+
 				"الأوامر المتاحة:\n/start - بدء الاستخدام\n/help - المساعدة\n"+
 				"/scan +14155552671 - فحص PhoneInfoga\n"+
-				"/veiled +967771296378 - بيانات الرقم التقنية العامة عبر Veiled Eye\n\n"+
+				"/veiled +967771296378 - بيانات الرقم التقنية العامة عبر Veiled Eye\n"+
+				"/domain example.com - تحليل DNS وشهادة TLS للدومين\n\n"+
 				"أو أرسل رقم الهاتف مباشرة مثل +967771296378 ليبدأ التحليل التلقائي بجميع الأدوات.\\n"+
 				"النتائج متاحة في المحادثات الخاصة فقط. استخدم الخدمة للأرقام التي تملك حق فحصها.")
 	case "/veiled":
@@ -277,6 +280,18 @@ func handleTelegramMessage(token string, chatID, userID int64, text string) erro
 		if err != nil {
 			logrus.WithError(err).Warn("Veiled Eye scan failed")
 			return sendTelegramMessage(token, chatID, "تعذر تشغيل Veiled Eye. تحقق من سجل Render أو أعد المحاولة لاحقاً.")
+		}
+		return sendTelegramMessage(token, chatID, output)
+	case "/domain":
+		if len(args) != 1 {
+			return sendTelegramMessage(token, chatID, "طريقة الاستخدام:\\n/domain example.com")
+		}
+		if err := sendTelegramMessage(token, chatID, "⏳ جارٍ جمع سجلات DNS وفحص شهادة TLS العامة..."); err != nil {
+			return err
+		}
+		output, err := runDomainRecon(args[0])
+		if err != nil {
+			return sendTelegramMessage(token, chatID, "❌ تعذر تحليل النطاق: "+err.Error())
 		}
 		return sendTelegramMessage(token, chatID, output)
 	case "/scan":
@@ -481,6 +496,74 @@ func runVeiledEyeScan(number string) (string, error) {
 		"نوع الخط: " + get("line_type") + "\n" +
 		"المناطق الزمنية: " + timezones + "\n\n" +
 		"ملاحظة: تم تعطيل فحوص الحسابات والبحث عبر الويب؛ النتيجة تقتصر على بيانات الرقم التقنية العامة.", nil
+}
+
+// runDomainRecon performs passive DNS lookups and a TLS handshake against a public hostname.
+func runDomainRecon(input string) (string, error) {
+	host := strings.ToLower(strings.TrimSpace(input))
+	host = strings.TrimSuffix(host, ".")
+	if len(host) == 0 || len(host) > 253 || strings.ContainsAny(host, "/\\\\:@?# ") {
+		return "", errors.New("أدخل اسم نطاق صحيحاً مثل example.com")
+	}
+	if net.ParseIP(host) != nil {
+		return "", errors.New("أدخل اسم نطاق وليس عنوان IP")
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", errors.New("صيغة اسم النطاق غير صحيحة")
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return "", errors.New("اسم النطاق يجب أن يستخدم أحرف ASCII قياسية")
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", errors.New("لم يتم العثور على سجلات A/AAAA عامة")
+	}
+	for _, item := range ips {
+		ip := item.IP
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return "", errors.New("تم رفض النطاق لأنه يحل إلى عنوان غير عام")
+		}
+	}
+	ipStrings := make([]string, 0, len(ips))
+	for _, item := range ips { ipStrings = append(ipStrings, item.IP.String()) }
+	var lines []string
+	lines = append(lines, "🌐 تقرير النطاق: "+host, "", "📍 عناوين IP:", strings.Join(ipStrings, ", "))
+	if records, e := net.DefaultResolver.LookupMX(ctx, host); e == nil && len(records) > 0 {
+		values := make([]string, 0, len(records))
+		for _, record := range records { values = append(values, strings.TrimSuffix(record.Host, ".")+" (أولوية "+strconv.Itoa(int(record.Pref))+")") }
+		lines = append(lines, "", "✉️ سجلات MX:", strings.Join(values, "\\n"))
+	} else { lines = append(lines, "", "✉️ سجلات MX: غير متاحة") }
+	if records, e := net.DefaultResolver.LookupNS(ctx, host); e == nil && len(records) > 0 {
+		values := make([]string, 0, len(records))
+		for _, record := range records { values = append(values, strings.TrimSuffix(record.Host, ".")) }
+		lines = append(lines, "", "🧭 خوادم DNS:", strings.Join(values, ", "))
+	}
+	if records, e := net.DefaultResolver.LookupTXT(ctx, host); e == nil && len(records) > 0 {
+		if len(records) > 5 { records = records[:5] }
+		lines = append(lines, "", "📝 سجلات TXT:", strings.Join(records, "\\n"))
+	}
+	// Pin the TLS connection to an already-validated public IP to avoid DNS rebinding.
+	conn, dialErr := net.DialTimeout("tcp", net.JoinHostPort(ips[0].IP.String(), "443"), 5*time.Second)
+	if dialErr == nil {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		_ = tlsConn.SetDeadline(time.Now().Add(5*time.Second))
+		if handshakeErr := tlsConn.Handshake(); handshakeErr == nil {
+			state := tlsConn.ConnectionState()
+			if len(state.PeerCertificates) > 0 {
+				cert := state.PeerCertificates[0]
+				lines = append(lines, "", "🔐 شهادة TLS:", "المُصدر: "+cert.Issuer.String(), "صالحة من: "+cert.NotBefore.UTC().Format("2006-01-02"), "تنتهي: "+cert.NotAfter.UTC().Format("2006-01-02"), "بروتوكول: "+tls.VersionName(state.Version))
+			}
+		} else { lines = append(lines, "", "🔐 شهادة TLS: تعذر إكمال المصافحة") }
+		_ = tlsConn.Close()
+	} else { lines = append(lines, "", "🔐 شهادة TLS: المنفذ 443 غير متاح") }
+	lines = append(lines, "", "ملاحظة: فحص سلبي لسجلات DNS وشهادة TLS العامة فقط؛ لا يجري استغلالاً أو فحص منافذ.")
+	return strings.Join(lines, "\\n"), nil
 }
 
 func runPhoneInfogaScan(number string) (string, error) {
